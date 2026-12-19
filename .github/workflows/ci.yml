@@ -96,7 +96,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Prepare Android release signing
+      - name: Build client
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+          GRADLE_OPTS: ${{ matrix.platform == 'apk' && '-Dorg.gradle.workers.max=1' || '' }}
+        shell: bash
+        run: python scripts/build_client.py "$BUILD_PLATFORM" --build-number "$GITHUB_RUN_NUMBER"
+      - name: Sign Android release with apksigner
         if: matrix.platform == 'apk' && env.RELEASE_TAG != ''
         env:
           KEYSTORE_BASE64: ${{ secrets.ROBOLAB_ANDROID_KEYSTORE }}
@@ -113,15 +119,13 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
           keytool -list -storetype PKCS12 -keystore "$keystore" \
             -storepass:env KEYSTORE_PASSWORD -alias robolab >/dev/null
-          printf 'FLET_ANDROID_SIGNING_KEY_STORE=%s\n' "$keystore" >> "$GITHUB_ENV"
-          printf 'FLET_ANDROID_SIGNING_KEY_ALIAS=robolab\n' >> "$GITHUB_ENV"
-      - name: Build client
-        env:
-          BUILD_PLATFORM: ${{ matrix.platform }}
-          FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD: ${{ matrix.platform == 'apk' && env.RELEASE_TAG != '' && secrets.ROBOLAB_ANDROID_KEYSTORE_PASSWORD || '' }}
-          GRADLE_OPTS: ${{ matrix.platform == 'apk' && '-Dorg.gradle.workers.max=1' || '' }}
-        shell: bash
-        run: python scripts/build_client.py "$BUILD_PLATFORM" --build-number "$GITHUB_RUN_NUMBER"
+          signer=$(find "${ANDROID_HOME:?}/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          apk=(dist/*.apk)
+          test "${#apk[@]}" -eq 1
+          "$signer" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias robolab \
+            --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD \
+            --v4-signing-enabled false --out "$RUNNER_TEMP/signed.apk" "${apk[0]}"
+          mv "$RUNNER_TEMP/signed.apk" "${apk[0]}"
       - name: Verify APK signature
         if: matrix.platform == 'apk'
         shell: bash
