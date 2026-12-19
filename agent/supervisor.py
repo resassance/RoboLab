@@ -12,8 +12,10 @@ from pathlib import Path
 from time import monotonic
 from uuid import UUID, uuid4
 
+from agent.camera import CameraPreview, CameraUnavailable
 from agent.experiments import ExperimentStore
-from agent.yahboom import Yahboom
+from agent.telemetry import TelemetrySampler
+from agent.yahboom import DeviceBusy, Yahboom
 from common.parameters import Value
 from common.protocol import (
     LOG_LIMIT,
@@ -33,15 +35,57 @@ from common.protocol import (
 )
 
 STOP_TIMEOUT = 3
+SUDO = "/usr/bin/sudo"
+
+# Only the privileged parent can reliably stop the entire root process group.
+SUDO_RUNNER = """
+import os, select, signal, subprocess, sys, time
+
+child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, start_new_session=True)
+def send(sig):
+    try:
+        os.killpg(child.pid, sig)
+    except ProcessLookupError:
+        pass
+
+deadline = None
+try:
+    while child.poll() is None:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        if select.select([0], [], [], 0.05)[0]:
+            if os.read(0, 1) != b'i':
+                break
+            send(signal.SIGINT)
+            deadline = time.monotonic() + 2
+finally:
+    send(signal.SIGKILL)
+    child.wait()
+sys.exit(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+"""
 HEARTBEAT_TIMEOUT = 4.0
 EMERGENCY_TIMEOUT = 3.5
 PROCESS_POLL = 0.05
 LOG_LINE_LIMIT = 1000
 MAX_METRIC_NAMES = 32
 MAX_METRIC_SAMPLES = 1000
+TELEMETRY_PERIOD = 1.0
+TELEMETRY_FIELDS = (
+    "cpu_percent",
+    "ram_used_bytes",
+    "ram_total_bytes",
+    "temperature_c",
+    "network_rx_bytes",
+    "network_tx_bytes",
+)
+MAX_TELEMETRY_SAMPLES = 3600 * len(TELEMETRY_FIELDS)
 
 
 class RunConflict(Exception):
+    pass
+
+
+class RunStopUnconfirmed(Exception):
     pass
 
 
@@ -71,7 +115,12 @@ class Run:
     sequence: int = 0
     metrics: dict[str, float] = field(default_factory=dict)
     samples: deque[MetricSample] = field(default_factory=lambda: deque(maxlen=MAX_METRIC_SAMPLES))
+    telemetry: deque[MetricSample] = field(
+        default_factory=lambda: deque(maxlen=MAX_TELEMETRY_SAMPLES)
+    )
     device_fd: int | None = None
+    process_group: bool = False
+    sudo: bool = False
     lease: Lease | None = None
     watchdog: asyncio.Task[None] | None = None
 
@@ -93,10 +142,15 @@ class Run:
 
 class Supervisor:
     def __init__(
-        self, hardware: Yahboom | None = None, history: ExperimentStore | None = None
+        self,
+        hardware: Yahboom | None = None,
+        history: ExperimentStore | None = None,
+        *,
+        sampler: TelemetrySampler | None = None,
     ) -> None:
         self.hardware = hardware
         self.history = history
+        self.sampler = sampler
         self.safety = SafetyState() if hardware is not None else None
         self.safety_generation = 0
         self.current: Run | None = None
@@ -118,16 +172,23 @@ class Supervisor:
         manual_seconds: float | None = None,
         script_name: str | None = None,
         parameters: dict[str, Value] | None = None,
+        uploaded: bool = False,
+        generation: int | None = None,
+        sudo: bool = False,
     ) -> RunStarted:
         async with self.start_lock:
             if self.closing or self.active_run:
                 raise RunConflict("На агенте уже есть активный запуск.")
 
-            device = self.hardware if hardware_seconds is not None else None
-            if device is not None and self.safety is not None and self.safety.latched:
+            if generation is not None and generation != self.safety_generation:
+                raise RunConflict("Запуск отменён остановкой.")
+            device = self.hardware if hardware_seconds is not None or uploaded else None
+            if (device is not None or uploaded) and self.safety is not None and self.safety.latched:
                 raise RunConflict("Запуск заблокирован. Проверьте робота и снимите блокировку.")
 
             run = Run(script_id, script_name or script_id, parameters or {})
+            run.sudo = sudo
+            run.process_group = (uploaded or device is not None) and not sudo
             device_options = {}
             environment = os.environ.copy()
             environment.pop("ROBOLAB_TOKEN", None)
@@ -140,9 +201,16 @@ class Supervisor:
                     await self.confirm_cutoff(run.device_fd)
                     if self.safety is not None and self.safety.latched:
                         raise RunConflict("Запуск прерван аварийной остановкой.")
-                    executable = str(device.settings.python)
-                    device_options = {"pass_fds": (run.device_fd,), "start_new_session": True}
+                    if not uploaded:
+                        executable = str(device.settings.python)
+                        device_options = {"pass_fds": (run.device_fd,)}
+                prefix = []
+                if sudo:
+                    if not os.access(SUDO, os.X_OK):
+                        raise RunConflict("На Raspberry Pi не найден /usr/bin/sudo.")
+                    prefix = [SUDO, "-n", "-k", "--", executable, "-I", "-S", "-c", SUDO_RUNNER]
                 process = await asyncio.create_subprocess_exec(
+                    *prefix,
                     executable,
                     "-u",
                     "-X",
@@ -153,11 +221,12 @@ class Supervisor:
                     env=environment,
                     stdin=(
                         asyncio.subprocess.PIPE
-                        if manual_seconds is not None
+                        if manual_seconds is not None or sudo
                         else asyncio.subprocess.DEVNULL
                     ),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    start_new_session=run.process_group or sudo,
                     **device_options,
                 )
             except OSError:
@@ -176,8 +245,12 @@ class Supervisor:
                     run.device_fd = None
 
             run.process = process
+            if sudo:
+                self.append_log(run, "agent", "INFO", "Запуск через sudo без запроса пароля.")
             self.current = run
             lease_seconds = manual_seconds if manual_seconds is not None else hardware_seconds
+            if uploaded:
+                lease_seconds = math.inf
             if lease_seconds is not None:
                 now = monotonic()
                 interval = (
@@ -219,26 +292,52 @@ class Supervisor:
             raise
         self.update_cutoff(True)
 
-    async def emergency_stop(self) -> SafetyState:
-        assert self.hardware is not None
-        self.inhibit("Запрошена аварийная остановка.")
+    async def emergency_stop(self, camera: CameraPreview | None = None) -> SafetyState:
+        if self.hardware is not None:
+            self.inhibit("Запрошена аварийная остановка.")
+        else:
+            self.safety_generation += 1
         async with self.start_lock:
             run = self.active_run
-            if run is not None and run.device_fd is not None and run.task is not None:
+            hardware_run = run is not None and run.device_fd is not None
+            if run is not None:
                 self.stop(run.id, force=True)
+
+            camera_error = None
+            if camera is not None:
+                try:
+                    await camera.stop()
+                except (CameraUnavailable, OSError) as exc:
+                    camera_error = exc
+
+            run_timeout = None
+            if run is not None and run.task is not None:
                 try:
                     await asyncio.wait_for(asyncio.shield(run.task), timeout=EMERGENCY_TIMEOUT)
                 except TimeoutError as exc:
-                    self.inhibit("Завершение процессов и проверка ENA/ENB ещё не подтверждены.")
-                    self.update_cutoff(False)
-                    raise OSError("Emergency cutoff timed out") from exc
-                assert self.safety is not None
+                    if hardware_run:
+                        self.inhibit("Завершение процессов и проверка ENA/ENB ещё не подтверждены.")
+                        self.update_cutoff(False)
+                        raise OSError("Emergency cutoff timed out") from exc
+                    run_timeout = exc
+
+            if self.safety is not None:
+                if not hardware_run:
+                    try:
+                        await self.cutoff_with_lock()
+                    except DeviceBusy as exc:
+                        self.update_cutoff(False)
+                        if camera_error is not None:
+                            raise OSError("Device still busy after camera stop failed") from exc
+                        raise
                 if not self.safety.motor_disable_confirmed:
                     raise OSError("Motor enable cutoff not confirmed")
-            else:
-                await self.cutoff_with_lock()
-            assert self.safety is not None
-            return self.safety
+
+            if run_timeout is not None:
+                raise RunStopUnconfirmed from run_timeout
+            if camera_error is not None:
+                raise CameraUnavailable from camera_error
+            return self.safety if self.safety is not None else SafetyState()
 
     async def reset_safety(self) -> SafetyState:
         generation = self.safety_generation
@@ -278,7 +377,7 @@ class Supervisor:
         ):
             raise RunConflict("Подтверждение управления больше не действует.")
         pipe = run.process.stdin
-        if pipe is not None and not run.lease.armed:
+        if run.script_id == MANUAL_SCRIPT_ID and pipe is not None and not run.lease.armed:
             pipe.write(b"1")
             pipe.close()
             run.lease.armed = True
@@ -369,6 +468,7 @@ class Supervisor:
                 ),
                 logs=list(run.logs),
                 samples=list(run.samples),
+                telemetry=list(run.telemetry),
             )
         )
 
@@ -398,13 +498,32 @@ class Supervisor:
         assert process.stdout is not None and process.stderr is not None
         stdout = self.drain(run, process.stdout, "stdout")
         stderr = self.drain(run, process.stderr, "stderr")
-        if run.device_fd is None:
-            await asyncio.gather(process.wait(), stdout, stderr)
-            safe = True
-        else:
-            safe = await self.finish_hardware(run, process, stdout, stderr)
-        if run.watchdog is not None:
-            run.watchdog.cancel()
+        telemetry = (
+            asyncio.create_task(self.sample_telemetry(run, process))
+            if self.sampler is not None
+            and self.history is not None
+            and run.script_id != MANUAL_SCRIPT_ID
+            else None
+        )
+        try:
+            if run.device_fd is not None:
+                safe = await self.finish_hardware(run, process, stdout, stderr)
+            elif run.process_group:
+                try:
+                    await self.finish_group(process, asyncio.gather(stdout, stderr))
+                    safe = True
+                except TimeoutError:
+                    self.append_log(run, "agent", "ERROR", "Не удалось завершить сбор вывода.")
+                    safe = False
+            else:
+                await asyncio.gather(process.wait(), stdout, stderr)
+                safe = True
+        finally:
+            if run.watchdog is not None:
+                run.watchdog.cancel()
+            if telemetry is not None:
+                telemetry.cancel()
+                await asyncio.gather(telemetry, return_exceptions=True)
 
         run.finished = monotonic()
         run.finished_at = datetime.now(UTC)
@@ -414,8 +533,23 @@ class Supervisor:
             run.status = "stopped"
         else:
             run.status = "succeeded" if process.returncode == 0 else "failed"
+        if run.sudo and run.status == "failed" and process.returncode == 1:
+            self.append_log(
+                run, "agent", "ERROR", "Проверьте stderr скрипта и доступ к sudo без пароля на Pi."
+            )
         self.record_run(run)
         self.notify()
+
+    async def sample_telemetry(self, run: Run, process: asyncio.subprocess.Process) -> None:
+        assert self.sampler is not None
+        while process.returncode is None:
+            snapshot = await self.sampler.sample()
+            now = datetime.now(UTC)
+            for name in TELEMETRY_FIELDS:
+                value = getattr(snapshot, name)
+                if value is not None:
+                    run.telemetry.append(MetricSample(name=name, value=value, timestamp=now))
+            await asyncio.sleep(TELEMETRY_PERIOD)
 
     async def finish_hardware(
         self,
@@ -429,12 +563,14 @@ class Supervisor:
         safe = True
         try:
             try:
-                await self.wait_for_exit(process)
-                self.kill_group(process)
-                await asyncio.wait_for(readers, timeout=1)
+                if run.sudo:
+                    await self.wait_for_exit(process)
+                    await asyncio.wait_for(readers, timeout=1)
+                else:
+                    await self.finish_group(process, readers)
             except asyncio.CancelledError:
                 safe = False
-                self.kill_group(process)
+                self.stop(run.id, force=True)
                 try:
                     await asyncio.wait_for(self.wait_for_exit(process), timeout=STOP_TIMEOUT)
                 except TimeoutError:
@@ -465,17 +601,35 @@ class Supervisor:
                 run.device_fd = None
         return safe
 
+    async def finish_group(
+        self, process: asyncio.subprocess.Process, readers: asyncio.Future[list[None]]
+    ) -> None:
+        try:
+            await self.wait_for_exit(process)
+        finally:
+            self.kill_group(process)
+            await asyncio.wait_for(readers, timeout=1)
+
     def stop(self, run_id: UUID, *, force: bool = False) -> RunState:
         run = self.current
         if run is None or run.id != run_id:
             raise KeyError(run_id)
         process = run.process
         if process is not None and process.returncode is None:
+            if run.sudo:
+                assert process.stdin is not None
+                if force:
+                    process.stdin.close()
+                elif run.status == "running" and not process.stdin.is_closing():
+                    process.stdin.write(b"i")
+                run.status = "stopping"
+                self.notify()
+                return run.state()
             if process.stdin is not None:
                 process.stdin.close()
             if force:
                 run.status = "stopping"
-                if run.device_fd is not None:
+                if run.process_group:
                     self.kill_group(process)
                 else:
                     try:
@@ -514,17 +668,19 @@ class Supervisor:
             pass
 
     async def terminate(self, run: Run, process: asyncio.subprocess.Process) -> None:
-        uses_hardware = run.device_fd is not None
         try:
-            process.terminate()
-            wait = self.wait_for_exit(process) if uses_hardware else process.wait()
+            if run.process_group and run.script_id.startswith("uploaded-"):
+                os.killpg(process.pid, signal.SIGINT)
+            else:
+                process.terminate()
+            wait = self.wait_for_exit(process) if run.process_group else process.wait()
             timeout = 0.25 if run.script_id == MANUAL_SCRIPT_ID else STOP_TIMEOUT
             await asyncio.wait_for(wait, timeout=timeout)
         except ProcessLookupError:
             return
         except TimeoutError:
             self.append_log(run, "agent", "WARNING", "Процесс не ответил на сигнал остановки.")
-            if uses_hardware:
+            if run.process_group:
                 self.kill_group(process)
             else:
                 try:

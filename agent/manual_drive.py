@@ -50,12 +50,17 @@ def forward(hardware, stop):
     hardware.set_maneuver_mode(True)
     threshold = hardware.config.forward_threshold()
     distance = hardware.front_distance()
+    if stop.is_set():
+        raise RuntimeError("Движение не началось до истечения лимита.")
+    if distance is None or not distance > threshold:
+        raise RuntimeError("Дальномер не подтвердил свободный путь вперёд.")
+    emit("manual_started", DIRECTIONS["forward"], direction="forward")
     while not stop.is_set():
-        if distance is None or not distance > threshold:
-            raise RuntimeError("Дальномер не подтвердил свободный путь вперёд.")
         hardware.advance(hardware.config.forward_interval(distance))
         if not stop.is_set():
             distance = hardware.front_distance()
+            if distance is None or not distance > threshold:
+                raise RuntimeError("Дальномер не подтвердил свободный путь вперёд.")
 
 
 def drive(script_dir, config_path, direction, stop):
@@ -85,11 +90,13 @@ def drive(script_dir, config_path, direction, stop):
     try:
         hardware.initialize()
         if stop.is_set():
+            raise RuntimeError("Движение не началось до истечения лимита.")
+        if direction == "forward":
+            forward(hardware, stop)
             return
+        emit("manual_started", DIRECTIONS[direction], direction=direction)
         if direction in TURN_DEGREES:
             hardware.turn(TURN_DEGREES[direction])
-        elif direction == "forward":
-            forward(hardware, stop)
         else:
             hardware.pulse(
                 "backward",
@@ -119,10 +126,16 @@ def main():
     signal.signal(signal.SIGINT, stop.signal_stop)
     signal.signal(signal.SIGTERM, stop.signal_stop)
     if args.wait_for_arm and (os.read(sys.stdin.fileno(), 1) != b"1" or stop.is_set()):
-        return 0
-    emit("manual_started", DIRECTIONS[args.direction], direction=args.direction)
+        emit("manual_failed", "Агент не получил подтверждение запуска движения.", level="ERROR")
+        return 1
+    simulated = args.script_dir is None
     try:
-        if args.script_dir is None:
+        if simulated:
+            emit(
+                "manual_started",
+                f"Симуляция: {DIRECTIONS[args.direction]}",
+                direction=args.direction,
+            )
             stop.wait(MOCK_TURN_SECONDS if args.direction in TURN_DEGREES else MAX_SECONDS)
         else:
             drive(args.script_dir, args.config, args.direction, stop)
@@ -130,7 +143,8 @@ def main():
         emit("manual_failed", str(exc) or type(exc).__name__, level="ERROR")
         return 1
     reason = "signal" if stop.signalled else "time_limit" if stop.is_set() else "complete"
-    emit("manual_finished", "Движение завершено.", reason=reason)
+    message = "Симуляция завершена." if simulated else "Движение завершено."
+    emit("manual_finished", message, reason=reason)
     return 0
 
 

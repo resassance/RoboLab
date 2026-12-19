@@ -1,5 +1,6 @@
 import asyncio
 import shlex
+from collections.abc import Callable
 
 import flet as ft
 from pydantic import TypeAdapter
@@ -17,7 +18,7 @@ from client.appearance import (
     button_row,
 )
 from common.parameters import Parameter, Value
-from common.protocol import Script
+from common.protocol import MAX_COMMAND_LINE, Script
 
 PREFERENCES_TIMEOUT = 4
 VALUES = TypeAdapter(dict[str, Value])
@@ -57,17 +58,29 @@ class ParameterDialog:
         store: ConfigurationStore,
         initial: dict[str, Value],
         preset_names: set[str],
+        applied: Callable[[dict[str, Value]], None] | None = None,
     ) -> None:
         self.page = page
         self.script = script
         self.key = key
         self.store = store
         self.initial = initial
+        self.applied = applied
         self.preset_names = preset_names
         self.inputs: dict[str, ft.Switch | ft.RadioGroup | ft.TextField] = {}
         self.fields: dict[str, ft.Column] = {}
+        self.command_line = ft.TextField(
+            label="Аргументы",
+            hint_text='--speed 25 --label "Первый запуск"',
+            multiline=True,
+            max_lines=4,
+            max_length=MAX_COMMAND_LINE,
+            on_change=self.changed,
+        )
         self.preview = ft.TextField(
-            label="Параметры для агента" if script.requires_heartbeat else "Команда (POSIX)",
+            label="Параметры для агента"
+            if script.requires_heartbeat and not script.command_line
+            else "Команда (POSIX)",
             read_only=True,
             multiline=True,
             max_lines=4,
@@ -106,6 +119,8 @@ class ParameterDialog:
 
     def show(self) -> None:
         controls: list[ft.Control] = [self.presets]
+        if self.script.command_line:
+            controls.append(self.command_line)
         groups: dict[str, ft.Column] = {}
 
         for parameter in self.script.parameters:
@@ -177,6 +192,8 @@ class ParameterDialog:
         return ft.TextField(label=parameter.title, on_change=self.changed)
 
     def fill(self, values: dict[str, Value]) -> None:
+        if self.script.command_line:
+            self.command_line.value = str(values.get("arguments", ""))
         for parameter in self.script.parameters:
             control = self.inputs[parameter.key]
             value = values.get(parameter.key, parameter.default)
@@ -186,6 +203,8 @@ class ParameterDialog:
                 control.value = str(value)
 
     def values(self) -> dict[str, Value]:
+        if self.script.command_line:
+            return self.script.configuration({"arguments": self.command_line.value or ""})
         values: dict[str, Value] = {}
         first_error = None
         for parameter in self.script.parameters:
@@ -216,7 +235,7 @@ class ParameterDialog:
     def update_preview(self) -> None:
         try:
             arguments = self.script.arguments(self.values())
-            if not self.script.requires_heartbeat:
+            if self.script.command_line or not self.script.requires_heartbeat:
                 arguments = ["python", self.script.entrypoint or self.script.id, *arguments]
             self.preview.value = shlex.join(arguments)
             self.set_error("")
@@ -302,6 +321,8 @@ class ParameterDialog:
         if self.apply_button.disabled:
             return
         if await self.save(f"{self.key}.last", self.values()):
+            if self.applied is not None:
+                self.applied(self.values())
             self.page.pop_dialog()
 
     async def cancel(self, event: ft.ControlEvent) -> None:

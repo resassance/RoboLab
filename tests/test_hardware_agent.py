@@ -1,3 +1,4 @@
+import asyncio
 import os
 import signal
 import sys
@@ -8,8 +9,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent import main, supervisor
+from agent.camera import CameraPreview, CameraUnavailable
 from agent.main import create_app
 from agent.yahboom import Yahboom, YahboomSettings
+from common.protocol import SafetyState
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Yahboom uses Linux process groups")
 
@@ -133,6 +136,85 @@ def test_explicit_emergency_stop_holds_latch_until_reset(api, hardware):
         assert frame["run"]["status"] == "stopped"
     assert api.post("/safety/reset").status_code == 200
     assert hardware[1] == ["motor_off", "motor_off", "motor_off"]
+
+
+def test_emergency_stop_in_mock_stops_current_software_run():
+    with TestClient(create_app(TOKEN), headers=HEADERS) as api:
+        started = api.post("/runs", json={"script_id": "mock-robot"})
+        assert started.status_code == 201
+        assert api.post("/safety/stop", headers={"Authorization": ""}).status_code == 401
+        stop = api.post("/safety/stop")
+        assert stop.status_code == 200, stop.text
+        assert stop.json() == SafetyState().model_dump()
+        result = api.get(f"/history/{started.json()['id']}").json()
+        assert result["run"]["status"] == "stopped"
+        assert api.post("/safety/reset").status_code == 404
+        assert api.post("/safety/prepare-poweroff").status_code == 404
+        assert api.post("/runs", json={"script_id": "mock-robot"}).status_code == 201
+
+
+@pytest.mark.parametrize("device_busy", [False, True])
+def test_emergency_stop_signals_uploaded_run_before_waiting_on_camera(
+    hardware, tmp_path, monkeypatch, device_busy
+):
+    adapter, calls = hardware
+    adapter = Yahboom(adapter.settings.model_copy(update={"camera_device": "/dev/video0"}))
+    (tmp_path / "uploaded.py").write_text("import time; time.sleep(60)\n", encoding="utf-8")
+    stopped_before_camera = []
+
+    async def fail_camera_stop(self, camera_id=None):
+        if self.closed:
+            return
+        for _ in range(20):
+            if not process.exists():
+                break
+            await asyncio.sleep(0.01)
+        stopped_before_camera.append(not process.exists())
+        raise CameraUnavailable("synthetic camera stop failure")
+
+    monkeypatch.setattr(CameraPreview, "stop", fail_camera_stop)
+    app = create_app(TOKEN, adapter, experiments_dir=tmp_path)
+    with TestClient(app, headers=HEADERS) as api:
+        catalog = api.get("/scripts").json()
+        script = next(script for script in catalog if script["name"] == "uploaded.py")
+        request = {"script_id": script["id"], "supports_lease": True}
+        if device_busy:
+            lock = adapter.acquire()
+            try:
+                assert api.post("/runs", json=request).status_code == 409
+                assert not calls
+            finally:
+                os.close(lock)
+            return
+        started = api.post("/runs", json=request)
+        assert started.status_code == 201, started.text
+        process = Path(f"/proc/{started.json()['pid']}")
+        result = api.post("/safety/stop")
+        assert result.status_code == 503, result.text
+        assert stopped_before_camera == [True]
+        assert calls == ["motor_off", "motor_off"]
+        with api.websocket_connect("/events") as events:
+            packet = events.receive_json()
+            assert packet["run"]["status"] == "stopped"
+            assert packet["safety"]["latched"] is True
+            assert packet["safety"]["motor_disable_confirmed"] is True
+        assert api.post("/runs", json=request).status_code == 409
+
+
+def test_uploaded_loss_of_heartbeat_latches_and_cuts_power(hardware, tmp_path):
+    adapter, calls = hardware
+    (tmp_path / "run.py").write_text("import time; time.sleep(30)")
+    with TestClient(create_app(TOKEN, adapter, experiments_dir=tmp_path), headers=HEADERS) as api:
+        script = next(s for s in api.get("/scripts").json() if s["command_line"])
+        assert script["requires_heartbeat"]
+        data = {"script_id": script["id"]}
+        assert api.post("/runs", json=data).status_code == 422
+        started = api.post("/runs", json=data | {"supports_lease": True}).json()
+        assert started["lease"]
+        with api.websocket_connect("/events") as events:
+            packet = receive_until(events, lambda p: p["run"]["status"] == "stopped")
+            assert packet["safety"]["latched"] and packet["safety"]["motor_disable_confirmed"]
+        assert calls == ["motor_off", "motor_off"]
 
 
 def test_prepare_poweroff_holds_reset_until_latest_request_expires(api, monkeypatch):

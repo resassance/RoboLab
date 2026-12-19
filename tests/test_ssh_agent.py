@@ -155,9 +155,13 @@ def test_starts_agent_on_python_without_pip(tmp_path, monkeypatch):
 def test_starts_agent_in_clean_account_and_cleans_up_on_disconnect(tmp_path):
     from client.ssh_agent import AgentStartError, start_agent
 
+    experiments = tmp_path / "Мои скрипты"
+    experiments.mkdir()
+    (experiments / "report.py").write_text("print('experiment')\n")
+
     async def check():
         async with loopback_robot(tmp_path) as connection:
-            agent = await start_agent(connection)
+            agent = await start_agent(connection, experiments_dir=str(experiments))
             try:
                 url = f"http://127.0.0.1:{agent.port}/health"
                 async with httpx.AsyncClient() as client:
@@ -167,6 +171,25 @@ def test_starts_agent_in_clean_account_and_cleans_up_on_disconnect(tmp_path):
                     )
                     assert result.status_code == 200
                     assert result.json()["robot"] == "mock"
+                    assert result.json()["custom_scripts_available"]
+                    assert result.json()["sudo_available"]
+                    catalog = await client.get(
+                        f"http://127.0.0.1:{agent.port}/scripts",
+                        headers={"Authorization": f"Bearer {agent.token}"},
+                    )
+                    assert [s["name"] for s in catalog.json() if s["command_line"]] == ["report.py"]
+
+                    other = tmp_path / "Вторая"
+                    other.mkdir()
+                    (other / "next.py").write_text("print(42)")
+                    with pytest.raises(AgentStartError):
+                        await agent.select_folder(str(tmp_path.parent))
+                    await agent.select_folder(str(other))
+                    catalog = await client.get(
+                        f"http://127.0.0.1:{agent.port}/scripts",
+                        headers={"Authorization": f"Bearer {agent.token}"},
+                    )
+                    assert [s["name"] for s in catalog.json() if s["command_line"]] == ["next.py"]
 
                 with pytest.raises(AgentStartError, match="другом подключении"):
                     await start_agent(connection)
@@ -214,3 +237,20 @@ def test_agent_stops_when_ssh_connection_is_lost(tmp_path):
                     await asyncio.sleep(0.05)
 
     asyncio.run(check())
+
+
+def test_selected_driver_can_enable_motion_for_the_managed_session(tmp_path, monkeypatch):
+    import json
+
+    from client import ssh_agent_remote
+
+    driver = tmp_path / "driver"
+    driver.mkdir()
+    for name in ("robot_navigation.py", "robot_config.json"):
+        (driver / name).touch()
+    monkeypatch.setattr(ssh_agent_remote.os, "access", lambda *args: True)
+    monkeypatch.setattr(ssh_agent_remote, "run_check", lambda *args: True)
+    config = ssh_agent_remote.config_path(
+        tmp_path, tmp_path, tmp_path, str(driver), None, allow_motion=True
+    )
+    assert json.loads(config.read_text())["allow_motion"] is True

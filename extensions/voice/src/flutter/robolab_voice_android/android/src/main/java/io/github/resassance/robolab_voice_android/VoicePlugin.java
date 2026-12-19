@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
@@ -255,7 +256,10 @@ public final class VoicePlugin implements FlutterPlugin, ActivityAware,
                         SystemClock.sleep(10);
                     }
                 }
-            } catch (IOException | JSONException | RuntimeException | LinkageError error) {
+            } catch (LinkageError error) {
+                Log.e("RoboLabVoice", "Could not initialize Vosk", error);
+                main.post(() -> fail(this, "Не удалось загрузить распознавание речи."));
+            } catch (IOException | JSONException | RuntimeException error) {
                 String details = error.getMessage();
                 main.post(() -> fail(this,
                         details == null ? "Распознавание речи прервано." : details));

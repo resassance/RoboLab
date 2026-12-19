@@ -150,9 +150,18 @@ def test_agent_worker_waits_until_armed():
     )
     try:
         stdout, _ = proc.communicate(b"", timeout=3)
-        assert proc.returncode == 0
+        assert proc.returncode == 1
         assert b"manual_started" not in stdout
+        assert events(stdout)[0]["event"] == "manual_failed"
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_mock_events_identify_simulated_motion():
+    result = subprocess.run(command("left"), capture_output=True, text=True, timeout=3)
+    started, ended = events(result.stdout)
+    assert result.returncode == 0
+    assert "Симуляция" in started["message"]
+    assert "Симуляция" in ended["message"]

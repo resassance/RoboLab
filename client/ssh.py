@@ -193,11 +193,26 @@ class SshSession:
         token = await _read_token(self._connection)
         return await self._open_tunnel(AGENT_PORT), token
 
-    async def prepare_agent(self, script_dir: str | None) -> tuple[str, str]:
+    async def prepare_agent(
+        self,
+        script_dir: str | None,
+        *,
+        allow_motion: bool = False,
+        experiments_dir: str | None = None,
+    ) -> tuple[str, str]:
         if await self._has_existing_service():
+            if script_dir is not None or experiments_dir is not None:
+                raise SshError(
+                    "На Pi уже работает агент. Для его подключения оставьте поля папок пустыми."
+                )
             return await self.use_existing_agent()
         try:
-            agent = await start_agent(self._connection, script_dir=script_dir)
+            agent = await start_agent(
+                self._connection,
+                script_dir=script_dir,
+                allow_motion=allow_motion,
+                experiments_dir=experiments_dir,
+            )
         except AgentStartError as exc:
             raise SshError(str(exc)) from exc
         try:
@@ -230,6 +245,14 @@ class SshSession:
             raise SshError("Не удалось открыть локальный туннель SSH.") from exc
         self._listener = listener
         return f"http://{LOOPBACK}:{listener.get_port()}"
+
+    async def select_folder(self, folder: str) -> None:
+        if self._agent is None:
+            raise SshError("Этот агент позволяет запускать только файлы из настроенной папки.")
+        try:
+            await self._agent.select_folder(folder)
+        except AgentStartError as exc:
+            raise SshError(str(exc)) from exc
 
     async def close_agent(self) -> None:
         listener, self._listener = self._listener, None

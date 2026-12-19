@@ -51,6 +51,7 @@ ERRORS = {
         "В указанной папке должны быть читаемые robot_navigation.py и robot_config.json."
     ),
     "gpio": "У пользователя SSH нет доступа к GPIO или модулю RPi.GPIO.",
+    "experiments_directory": "Папка пользовательских скриптов на Pi недоступна.",
     "hardware_config": "Проверьте настройки Yahboom и доступ пользователя SSH к их путям.",
     "startup": "Не удалось запустить агент RoboLab в домашней папке на Pi.",
 }
@@ -109,6 +110,18 @@ class StartedAgent:
     token: str
     _process: asyncssh.SSHClientProcess[bytes]
 
+    async def select_folder(self, folder: str) -> None:
+        try:
+            async with asyncio.timeout(10):
+                self._process.stdin.write(
+                    json.dumps({"experiments_dir": folder}, ensure_ascii=False).encode() + b"\n"
+                )
+                await self._process.stdin.drain()
+                if (await read_response(self._process)).get("selected") is not True:
+                    raise ValueError
+        except (asyncssh.Error, TimeoutError, ValueError, EOFError, OSError) as exc:
+            raise AgentStartError("Не удалось выбрать папку на Pi. Проверьте соединение.") from exc
+
     async def close(self) -> None:
         await close_process(self._process)
 
@@ -125,14 +138,26 @@ async def close_process(process: asyncssh.SSHClientProcess[bytes]) -> None:
 
 
 async def start_agent(
-    connection: asyncssh.SSHClientConnection, *, script_dir: str | None = None
+    connection: asyncssh.SSHClientConnection,
+    *,
+    script_dir: str | None = None,
+    allow_motion: bool = False,
+    experiments_dir: str | None = None,
 ) -> StartedAgent:
+    if allow_motion and script_dir is None:
+        raise AgentStartError("Чтобы разрешить движение, выберите папку драйвера Yahboom.")
     if script_dir is not None and (
         not script_dir.startswith("/")
         or len(script_dir.encode("utf-8")) > 4096
         or any(character in script_dir for character in "\0\r\n")
     ):
         raise AgentStartError("Укажите абсолютный путь к папке Yahboom на Pi.")
+    if experiments_dir is not None and (
+        not experiments_dir.startswith("/")
+        or not experiments_dir.isprintable()
+        or len(experiments_dir.encode("utf-8")) > 4096
+    ):
+        raise AgentStartError("Укажите абсолютный путь к папке пользовательских скриптов на Pi.")
     try:
         bundle = agent_archive()
         if len(bundle) > MAX_ARCHIVE:
@@ -143,7 +168,15 @@ async def start_agent(
         raise AgentStartError("В приложении отсутствует комплект файлов агента.") from exc
 
     command = f"""exec python3 -I -u -c 'import base64;exec(base64.b64decode("{loader}"))'"""
-    header = json.dumps({"size": len(bundle), "script_dir": script_dir}, ensure_ascii=False)
+    header = json.dumps(
+        {
+            "size": len(bundle),
+            "script_dir": script_dir,
+            "allow_motion": allow_motion,
+            "experiments_dir": experiments_dir,
+        },
+        ensure_ascii=False,
+    )
     process = None
     try:
         async with asyncio.timeout(240):

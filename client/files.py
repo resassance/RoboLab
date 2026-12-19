@@ -18,7 +18,6 @@ from client.appearance import (
     CONTROL_RADIUS,
     ERROR,
     ERROR_TINT,
-    LINE,
     MUTED,
     SUCCESS,
     SUCCESS_TINT,
@@ -29,7 +28,7 @@ from client.appearance import (
     button_row,
 )
 from client.connection import RobotConnection, RobotError
-from client.sftp_files import SftpFiles
+from client.sftp_files import HOME_ROOT, SftpFiles
 from common.file_paths import valid_name
 from common.protocol import FileReceipt, FileStorage
 
@@ -136,7 +135,17 @@ class FilePanel:
         picker: ft.FilePicker,
         back: Callable[[ft.ControlEvent], Awaitable[None]],
         compact: bool,
+        *,
+        purpose: str | None = None,
+        launch: Callable[[str, str], Awaitable[None]] | None = None,
+        use_folder: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
+        self.launch = launch
+        self.purpose = purpose
+        self.accept = ft.FilledButton("Выбрать", height=44) if purpose else None
+        self.use_folder = use_folder
+        self.remote_files: dict[str, int | None] = {}
+        self.limit = 60
         self.page = page
         self.robot = robot
         self.picker = picker
@@ -157,11 +166,35 @@ class FilePanel:
         self.reload = ft.IconButton(
             ft.Icons.REFRESH, tooltip="Обновить папки", on_click=self.reload_folders
         )
-        self.heading = ft.Text("Файлы", size=34, weight=ft.FontWeight.W_700, expand=True)
+        self.heading = ft.Text("Файлы на роботе", size=28, weight=ft.FontWeight.W_700, expand=True)
+        self.search = ft.TextField(
+            hint_text="Поиск в этой папке",
+            prefix_icon=ft.Icons.SEARCH,
+            dense=True,
+            expand=True,
+            on_change=self.filter_entries,
+        )
+        self.up = ft.IconButton(
+            ft.Icons.ARROW_UPWARD, tooltip="На уровень выше", on_click=self.navigate
+        )
+        self.stats = ft.Text(size=13, color=MUTED)
+        self.scripts = ft.OutlinedButton(
+            "Скрипты", icon=ft.Icons.CODE, data="experiments", on_click=self.assign
+        )
+        self.driver = ft.OutlinedButton(
+            "Драйвер", icon=ft.Icons.MEMORY, data="driver", on_click=self.assign
+        )
+        self.roles = ft.Column(
+            [
+                ft.Text("Использовать эту папку", size=13, color=MUTED),
+                button_row(self.scripts, self.driver),
+            ],
+            spacing=4,
+        )
         self.breadcrumb = ft.Row(spacing=4, scroll=ft.ScrollMode.AUTO, auto_scroll=True)
-        self.folders_view = ft.ListView(expand=True, spacing=0)
+        self.folders_view = ft.Column(spacing=5, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         self.pick = ft.FilledButton(
-            "Выбрать файл", icon=ft.Icons.UPLOAD_FILE_OUTLINED, height=44, on_click=self.pick_file
+            "Загрузить", icon=ft.Icons.UPLOAD_FILE_OUTLINED, height=44, on_click=self.pick_file
         )
         self.replace = ft.OutlinedButton(
             "Другой файл", icon=ft.Icons.UPLOAD_FILE_OUTLINED, height=44, on_click=self.pick_file
@@ -197,7 +230,7 @@ class FilePanel:
             border_radius=CONTROL_RADIUS,
             padding=12,
         )
-        self.actions = button_row(self.pick, self.replace, self.send, self.cancel)
+        self.actions = ft.Row(spacing=8)
         self.progress_row = ft.Container(
             ft.Row([self.progress, self.progress_label], spacing=10),
             bgcolor=AMBER_TINT,
@@ -218,43 +251,61 @@ class FilePanel:
         self.drop_hint = ft.Text(
             "Перетащите файлы или папки сюда", color=MUTED, size=13, visible=False
         )
-        self.tray = ft.Container(
-            border=ft.Border.only(top=ft.BorderSide(1, LINE)),
-            padding=ft.Padding.only(top=16, bottom=4),
-            content=ft.Column(
-                [self.drop_hint, self.selection, self.progress_row, self.feedback, self.actions],
-                spacing=12,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            ),
+        self.tray = ft.Column(
+            [
+                button_row(self.actions, self.new_folder),
+                self.drop_hint,
+                self.selection,
+                self.progress_row,
+            ],
+            spacing=8,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            visible=purpose is None,
         )
         layout = ft.Column(
             [
-                ft.Row([self.back, self.heading, self.reload], spacing=4),
+                ft.Row([self.back, self.heading, self.reload], spacing=4, visible=purpose is None),
                 ft.Container(
                     bgcolor=TEAL_TINT,
                     border_radius=CONTROL_RADIUS,
                     padding=ft.Padding.symmetric(horizontal=6, vertical=2),
-                    content=self.breadcrumb,
+                    content=ft.Row([self.up, self.breadcrumb]),
                 ),
-                self.new_folder,
-                self.folders_view,
                 self.tray,
+                self.feedback,
+                self.roles,
+                ft.Row([self.search]),
+                self.stats,
+                self.folders_view,
             ],
-            spacing=12,
+            spacing=10,
+            tight=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
+        self.breadcrumb.expand = True
+        self.native_drop = self.native_drop and purpose is None
         self.drop_zone = (
             DropZone(content=layout, on_drop=self.receive_drop) if self.native_drop else None
         )
-        self.content = ft.Container(expand=True, content=self.drop_zone or layout)
+        self.content = ft.Container(
+            content=self.drop_zone or layout, width=520 if purpose else 1020
+        )
         self.render()
 
     def set_compact(self, compact: bool) -> None:
         self.compact = compact
         self.back.visible = compact
-        self.heading.size = 28 if compact else 34
-        self.content.padding = ft.Padding.symmetric(
-            horizontal=16 if compact else 26, vertical=14 if compact else 22
+        self.heading.size = 20 if compact else 28
+        self.new_folder.content = "Папка" if compact else "Новая папка"
+        self.new_folder.tooltip = "Создать папку"
+        for control in (self.driver, self.scripts):
+            control.height = 44
+        self.content.padding = (
+            0
+            if self.purpose
+            else ft.Padding.symmetric(
+                horizontal=16 if compact else 26, vertical=14 if compact else 22
+            )
         )
 
     def start(self) -> None:
@@ -290,8 +341,67 @@ class FilePanel:
             await self.load_folders(self.storage.roots[0], ())
 
     async def load_folders(self, root: str | None, path: tuple[str, ...]) -> None:
-        folders = await self.robot.file_folders(root, path) if root is not None else []
-        self.root, self.path, self.folders = root, path, folders
+        files = {}
+        if root is not None and isinstance(self.robot, SftpFiles):
+            folders, files = await self.robot.list_directory(root, path)
+        else:
+            folders = await self.robot.file_folders(root, path) if root is not None else []
+        if (root, path) != (self.root, self.path):
+            self.search.value = ""
+            self.limit = 60
+        self.root, self.path, self.folders, self.remote_files = root, path, folders, files
+
+    async def filter_entries(self, event: ft.ControlEvent) -> None:
+        self.limit = 60
+        self.refresh()
+
+    async def more(self, event: ft.ControlEvent) -> None:
+        self.limit += 60
+        self.refresh()
+
+    async def open_python(self, event: ft.ControlEvent) -> None:
+        path, name = event.control.data
+        if (
+            not self.launch
+            or self.purpose
+            or self.path != path
+            or self.root != HOME_ROOT
+            or not name.endswith(".py")
+            or name not in self.remote_files
+            or not isinstance(self.robot, SftpFiles)
+        ):
+            return
+
+        async def open_dialog():
+            folder = await self.robot.absolute_folder(path)
+            if not self.closed:
+                await self.launch(folder, name)
+
+        self.request(open_dialog)
+
+    async def assign(self, event: ft.ControlEvent) -> None:
+        if (
+            self.use_folder is None
+            or self.task
+            or self.root != HOME_ROOT
+            or not isinstance(self.robot, SftpFiles)
+        ):
+            return
+        try:
+            selected = await self.robot.absolute_folder(self.path)
+        except RobotError as exc:
+            self.message(str(exc), error=True)
+            self.refresh()
+            return
+        if not self.closed and self.use_folder is not None:
+            await self.use_folder(event.control.data, selected)
+
+    async def refresh_listing(self, root: str, path: tuple[str, ...]) -> None:
+        if isinstance(self.robot, SftpFiles):
+            try:
+                await self.load_folders(root, path)
+            except RobotError:
+                self.message(f"{self.notice.value} Обновите список вручную.", warning=True)
 
     async def reload_folders(self, event: ft.ControlEvent) -> None:
         if self.storage is None:
@@ -439,6 +549,7 @@ class FilePanel:
             if len(failures) > 1:
                 summary += f" Других ошибок: {len(failures) - 1}."
         self.message(summary, error=bool(failures))
+        await self.refresh_listing(root, path)
 
     async def pick_file(self, event: ft.ControlEvent) -> None:
         if self.closed or self.picking or self.task is not None or self.storage is None:
@@ -538,6 +649,8 @@ class FilePanel:
                 f"Сохранено на роботе: {' / '.join((receipt.root, *receipt.path, receipt.name))}"
             )
 
+            await self.refresh_listing(root, path)
+
     def clear_file(self) -> None:
         if self.file is not None:
             self.release_cached_file(self.file)
@@ -586,6 +699,8 @@ class FilePanel:
         if not self.closed:
             self.render()
             self.content.update()
+            if self.accept is not None:
+                self.accept.update()
 
     def render(self) -> None:
         busy = self.task is not None or self.picking
@@ -595,32 +710,54 @@ class FilePanel:
         self.drop_hint.visible = self.native_drop and self.root is not None and not busy
         if self.drop_zone is not None:
             self.drop_zone.accepting = self.drop_hint.visible and not self.creating_folder
+        single = bool(self.storage and len(self.storage.roots) == 1)
+        self.up.data = (self.root, self.path[:-1]) if self.path else (None, ())
+        self.up.disabled = busy or self.root is None or (single and not self.path)
+        if self.accept is not None:
+            self.accept.disabled = (
+                busy
+                or self.root is None
+                or (self.purpose == "driver" and "robot_navigation.py" not in self.remote_files)
+            )
+        self.roles.visible = self.use_folder is not None and self.root == HOME_ROOT
+        self.driver.disabled = busy or "robot_navigation.py" not in self.remote_files
+        self.driver.tooltip = (
+            "Нужен robot_navigation.py" if self.driver.disabled else "Выбрать для Yahboom"
+        )
+        self.scripts.disabled = busy
         self.breadcrumb.controls = [
             ft.IconButton(
-                ft.Icons.FOLDER_OUTLINED,
+                ft.Icons.HOME_OUTLINED,
                 icon_color=TEAL,
                 tooltip="Рабочие папки",
-                data=(None, ()),
+                data=(self.root if single else None, ()),
                 on_click=self.navigate,
                 disabled=busy or self.root is None,
             ),
         ]
+        if single:
+            self.breadcrumb.controls.clear()
         if self.root is not None:
             for index, part in enumerate((self.root, *self.path)):
                 crumb = (
-                    ft.Text(part, color=TEAL, weight=ft.FontWeight.W_600)
+                    ft.Text(
+                        "Домой" if self.root == HOME_ROOT and index == 0 else part,
+                        color=TEAL,
+                        weight=ft.FontWeight.W_600,
+                    )
                     if index == len(self.path)
                     else ft.TextButton(
-                        part,
+                        "Домой" if self.root == HOME_ROOT and index == 0 else part,
                         data=(self.root, self.path[:index]),
                         disabled=busy,
                         on_click=self.navigate,
                     )
                 )
-                self.breadcrumb.controls += [
-                    ft.Icon(ft.Icons.CHEVRON_RIGHT, size=16, color=MUTED),
-                    crumb,
-                ]
+                if self.breadcrumb.controls:
+                    self.breadcrumb.controls.append(
+                        ft.Icon(ft.Icons.CHEVRON_RIGHT, size=16, color=MUTED)
+                    )
+                self.breadcrumb.controls.append(crumb)
         else:
             self.breadcrumb.controls.append(ft.Text("Рабочие папки", color=MUTED))
         entries = (
@@ -630,39 +767,94 @@ class FilePanel:
             if self.storage
             else []
         )
-        if entries:
-            self.folders_view.controls = [
-                ft.Container(
-                    bgcolor=SURFACE,
-                    border=ft.Border.only(bottom=ft.BorderSide(1, LINE)),
-                    content=ft.ListTile(
-                        leading=ft.Icon(ft.Icons.FOLDER_OUTLINED, color=TEAL, size=22),
-                        title=ft.Text(
-                            name,
-                            color=TEXT,
-                            max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        ),
-                        trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT, color=MUTED, size=20),
-                        content_padding=ft.Padding.symmetric(horizontal=10),
-                        data=location,
-                        disabled=busy,
-                        on_click=self.navigate,
-                    ),
-                )
-                for name, location in entries
-            ]
-        else:
-            note = (
-                "Загружаем папки…"
-                if self.task is not None and not self.sending
-                else "В этой папке нет вложенных папок."
-                if self.root is not None
-                else "Выберите рабочую папку."
-                if self.storage is not None
-                else "Папки робота пока недоступны."
+        query = (self.search.value or "").casefold().strip()
+        rows = [(name, location) for name, location in entries if query in name.casefold()]
+        rows.extend((name, None) for name in self.remote_files if query in name.casefold())
+        count = sum(n.endswith(".py") for n in self.remote_files)
+        driver = "robot_navigation.py" in self.remote_files
+        self.stats.color = MUTED
+        if self.purpose == "driver":
+            self.stats.value = (
+                "Найден robot_navigation.py" if driver else "Ищем папку с robot_navigation.py"
             )
-            self.folders_view.controls = [ft.Container(ft.Text(note, color=MUTED), padding=12)]
+            self.stats.color = SUCCESS if driver else AMBER
+        else:
+            self.stats.value = f"Папок · {len(entries)}"
+            if isinstance(self.robot, SftpFiles):
+                self.stats.value += f"     Файлов · {len(self.remote_files)}     Python · {count}"
+        if query:
+            self.stats.value = f"Найдено · {len(rows)}"
+        controls = []
+        for name, location in rows[: self.limit]:
+            folder = location is not None
+            python = name.endswith(".py") and not folder
+            runnable = python and self.launch is not None and not self.purpose
+            size = self.remote_files.get(name)
+            icon = (
+                ft.Icons.FOLDER
+                if folder
+                else ft.Icons.CODE
+                if python
+                else ft.Icons.DESCRIPTION_OUTLINED
+            )
+            controls.append(
+                ft.Container(
+                    ft.Row(
+                        [
+                            ft.Icon(
+                                icon,
+                                color=TEAL if folder else SUCCESS if python else MUTED,
+                                size=22,
+                            ),
+                            ft.Text(
+                                name,
+                                expand=True,
+                                color=TEXT,
+                                weight=ft.FontWeight.W_500,
+                                selectable=not folder and not runnable,
+                            ),
+                            ft.Icon(ft.Icons.CHEVRON_RIGHT, color=MUTED, size=18)
+                            if folder
+                            else ft.Text(
+                                file_size(size) if size is not None else "", size=12, color=MUTED
+                            ),
+                            *(
+                                [ft.Icon(ft.Icons.PLAY_ARROW_ROUNDED, size=21, color=TEAL)]
+                                if runnable
+                                else []
+                            ),
+                        ],
+                        spacing=10,
+                    ),
+                    bgcolor=SURFACE,
+                    border_radius=CONTROL_RADIUS,
+                    padding=ft.Padding.symmetric(horizontal=12, vertical=13),
+                    data=(self.path, name) if runnable else location,
+                    on_click=None
+                    if busy
+                    else self.navigate
+                    if folder
+                    else self.open_python
+                    if runnable
+                    else None,
+                )
+            )
+        if len(rows) > self.limit:
+            controls.append(
+                ft.TextButton(f"Показать ещё · {len(rows) - self.limit}", on_click=self.more)
+            )
+        if not controls:
+            note = (
+                "Загрузка…"
+                if busy
+                else "Совпадений нет"
+                if query
+                else "Папка пуста"
+                if isinstance(self.robot, SftpFiles)
+                else "Нет вложенных папок"
+            )
+            controls.append(ft.Container(ft.Text(note, color=MUTED), padding=12))
+        self.folders_view.controls = controls
         self.pick.disabled = self.replace.disabled = busy or self.storage is None
         self.pick.visible = self.file is None and not self.sending
         self.replace.visible = self.file is not None and not self.sending
@@ -678,6 +870,9 @@ class FilePanel:
         self.actions.controls = [
             button for button in (self.pick, self.replace, self.send, self.cancel) if button.visible
         ]
+        self.new_folder.visible = self.file is None and not self.sending
+        for action in self.actions.controls:
+            action.expand = 1
         self.progress_row.visible = self.sending
         if self.sending and self.sent == 0:
             self.progress.value = 0

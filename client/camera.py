@@ -175,6 +175,9 @@ class CameraPanel:
             min_tile_height=32,
             maintain_state=True,
         )
+        self.collapse = ft.IconButton(
+            ft.Icons.EXPAND_LESS, tooltip="Свернуть камеру", on_click=self.toggle_preview
+        )
         self.content = ft.Container(
             content=ft.Column(
                 [
@@ -183,6 +186,7 @@ class CameraPanel:
                             ft.Icon(ft.Icons.VIDEOCAM_OUTLINED, size=21, color=TEAL),
                             ft.Text("Камера", size=21, weight=ft.FontWeight.W_700, color=TEXT),
                             self.compact_status,
+                            self.collapse,
                         ],
                         spacing=8,
                     ),
@@ -202,6 +206,12 @@ class CameraPanel:
             border_radius=CONTROL_RADIUS,
             padding=12,
         )
+
+    async def toggle_preview(self, event: ft.ControlEvent) -> None:
+        self.preview.visible = not self.preview.visible
+        self.collapse.icon = ft.Icons.EXPAND_LESS if self.preview.visible else ft.Icons.EXPAND_MORE
+        self.collapse.tooltip = "Свернуть камеру" if self.preview.visible else "Развернуть камеру"
+        self.refresh()
 
     def set_compact(self, compact: bool) -> None:
         self.compact = compact

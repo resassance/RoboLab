@@ -76,6 +76,8 @@ class RobotConnection:
         self.observability_available = False
         self.files_available = False
         self.manual_available = False
+        self.custom_scripts_available = False
+        self.sudo_available = False
 
     def http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -96,6 +98,13 @@ class RobotConnection:
             raise RobotError("Агент недоступен.") from exc
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
+            if path == "/runs" and code in (403, 409, 422):
+                try:
+                    body = exc.response.json()
+                except ValueError:
+                    body = None
+                if isinstance(body, dict) and isinstance(body.get("detail"), str):
+                    raise RobotError(body["detail"], retryable=False) from exc
             if code in (401, 403):
                 raise RobotError("Агент отклонил токен.", retryable=False) from exc
             if path == "/manual" or path.startswith("/manual/"):
@@ -130,6 +139,13 @@ class RobotConnection:
                     409: "Команда безопасности пока недоступна. Проверьте состояние робота.",
                     503: "Агент не подтвердил программное отключение двигателей.",
                 }.get(code, f"Ошибка команды безопасности HTTP {code}.")
+                if code == 503 and path == "/safety/stop":
+                    try:
+                        body = exc.response.json()
+                    except ValueError:
+                        body = None
+                    if isinstance(body, dict) and isinstance(body.get("detail"), str):
+                        detail = body["detail"]
                 raise RobotError(detail, retryable=code >= 500) from exc
             if path == "/telemetry" or path == "/history" or path.startswith("/history/"):
                 detail = {
@@ -181,7 +197,14 @@ class RobotConnection:
             self.observability_available = health.observability_available
             self.files_available = health.files_available
             self.manual_available = health.manual_available
-            return CATALOG.validate_json(await self.request("GET", "/scripts"))
+            self.custom_scripts_available = health.custom_scripts_available
+            self.sudo_available = health.sudo_available
+            catalog = CATALOG.validate_json(await self.request("GET", "/scripts"))
+            if any(s.command_line and not s.requires_heartbeat for s in catalog):
+                raise RobotError(
+                    "Обновите агент для контроля связи со своими скриптами.", retryable=False
+                )
+            return catalog
         except ValidationError as exc:
             raise RobotError("Агент вернул неизвестный формат данных.", retryable=False) from exc
 
@@ -299,9 +322,16 @@ class RobotConnection:
         await self.request("DELETE", f"/camera/{session_id}")
 
     async def start(
-        self, script_id: str, parameters: dict[str, Value], *, requires_heartbeat: bool = False
+        self,
+        script_id: str,
+        parameters: dict[str, Value],
+        *,
+        requires_heartbeat: bool = False,
+        sudo: bool = False,
     ) -> RunStarted:
         payload: dict[str, object] = {"script_id": script_id}
+        if sudo:
+            payload["sudo"] = True
         if parameters:
             payload["parameters"] = parameters
         if requires_heartbeat:
@@ -346,7 +376,8 @@ class RobotConnection:
     async def safety_request(
         self, action: Literal["stop", "reset", "prepare-poweroff"]
     ) -> SafetyState:
-        data = await self.request("POST", f"/safety/{action}")
+        options = {"timeout": 10.0} if action == "stop" else {}
+        data = await self.request("POST", f"/safety/{action}", **options)
         try:
             return SafetyState.model_validate_json(data)
         except ValidationError as exc:

@@ -223,3 +223,22 @@ def test_stop_timeout_retains_session_until_worker_exits(monkeypatch, fake_camer
             time.sleep(0.02)
         if sys.platform != "win32":
             assert fake_camera[2].exists()
+
+
+def test_uploaded_script_and_preview_cannot_share_camera(fake_camera, tmp_path):
+    (tmp_path / "capture.py").write_text("import time;time.sleep(25)")
+    with TestClient(
+        create_app(TOKEN, mock_camera=True, experiments_dir=tmp_path), headers=AUTH
+    ) as api:
+        script = next(s for s in api.get("/scripts").json() if s["name"] == "capture.py")
+        request = {"script_id": script["id"], "supports_lease": True}
+        camera_url = start_camera(api)
+        assert api.post("/runs", json=request).status_code == 409
+        assert api.delete(camera_url).is_success
+        started = api.post("/runs", json=request)
+        assert started.status_code == 201
+        assert (
+            api.post("/camera", json={"view": "original", "fps": 3, "quality": 60}).status_code
+            == 409
+        )
+        assert api.post("/safety/stop").is_success

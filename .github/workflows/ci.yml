@@ -8,6 +8,9 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      new_tag:
+        description: Publish a new version from main after successful builds (e.g. v0.1.7)
+        type: string
       release_tag:
         description: Existing tag to build and publish
         type: string
@@ -19,7 +22,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+  RELEASE_TAG: ${{ inputs.new_tag || inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
 
 jobs:
   test:
@@ -68,6 +71,14 @@ jobs:
       - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
+      - name: Check new release source
+        if: inputs.new_tag
+        shell: bash
+        env:
+          EXISTING_TAG: ${{ inputs.release_tag }}
+          DESKTOP_RUN: ${{ inputs.desktop_run_id }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && -z "$EXISTING_TAG" && -z "$DESKTOP_RUN" ]]
       - name: Verify release version
         if: env.RELEASE_TAG != ''
         run: python -c "import os, pathlib, tomllib; version = tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version']; assert os.environ['RELEASE_TAG'] == 'v' + version, 'Tag does not match project version'"
@@ -85,9 +96,29 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Prepare Android release signing
+        if: matrix.platform == 'apk' && env.RELEASE_TAG != ''
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ROBOLAB_ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ROBOLAB_ANDROID_KEYSTORE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$KEYSTORE_BASE64" || -z "$KEYSTORE_PASSWORD" ]]; then
+            echo "::error::Android release signing secrets are missing."
+            exit 1
+          fi
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/robolab-XXXXXX.p12")
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          keytool -list -storetype PKCS12 -keystore "$keystore" \
+            -storepass:env KEYSTORE_PASSWORD -alias robolab >/dev/null
+          printf 'FLET_ANDROID_SIGNING_KEY_STORE=%s\n' "$keystore" >> "$GITHUB_ENV"
+          printf 'FLET_ANDROID_SIGNING_KEY_ALIAS=robolab\n' >> "$GITHUB_ENV"
       - name: Build client
         env:
           BUILD_PLATFORM: ${{ matrix.platform }}
+          FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD: ${{ matrix.platform == 'apk' && env.RELEASE_TAG != '' && secrets.ROBOLAB_ANDROID_KEYSTORE_PASSWORD || '' }}
           GRADLE_OPTS: ${{ matrix.platform == 'apk' && '-Dorg.gradle.workers.max=1' || '' }}
         shell: bash
         run: python scripts/build_client.py "$BUILD_PLATFORM" --build-number "$GITHUB_RUN_NUMBER"
@@ -98,6 +129,10 @@ jobs:
           set -euo pipefail
           signer=$(find "${ANDROID_HOME:?}/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           "$signer" verify dist/*.apk
+          if [[ -n "$RELEASE_TAG" ]]; then
+            certificate=$("$signer" verify --print-certs dist/*.apk | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+            test "$certificate" = b19eec0930e4fa580651cbf2e8f1180e908d7f3cf34698fcf66aa65c67b380de
+          fi
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: client-${{ matrix.platform }}
@@ -106,7 +141,7 @@ jobs:
           compression-level: 0
 
   release:
-    if: inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag')
+    if: inputs.new_tag || inputs.release_tag || (github.event_name == 'push' && github.ref_type == 'tag')
     needs: package
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -147,6 +182,7 @@ jobs:
           merge-multiple: true
       - name: Publish release
         env:
+          NEW_TAG: ${{ inputs.new_tag }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
@@ -155,4 +191,7 @@ jobs:
           version=${RELEASE_TAG#v}
           assets=("RoboLab-$version-linux-x64.tar.gz" "RoboLab-$version-windows-x64.zip" "RoboLab-$version-android.apk")
           sha256sum "${assets[@]}" > SHA256SUMS.txt
+          if [[ -n "$NEW_TAG" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$NEW_TAG" -f sha="$GITHUB_SHA"
+          fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${assets[@]}" SHA256SUMS.txt

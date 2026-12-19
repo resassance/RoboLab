@@ -146,3 +146,23 @@ def test_linux_telemetry_uses_proc_deltas_and_optional_thermal_sensor(tmp_path):
         assert second.network_operational is False
 
     asyncio.run(exercise())
+
+
+def test_system_telemetry_is_recorded_without_opening_the_dashboard(monkeypatch):
+    from datetime import UTC, datetime
+
+    from agent.telemetry import SystemSample, TelemetrySampler
+
+    async def sample(self):
+        return SystemSample(datetime.now(UTC), cpu_percent=37.5, ram_used_bytes=8192)
+
+    monkeypatch.setattr(TelemetrySampler, "sample", sample)
+    with TestClient(create_app(TOKEN), headers=AUTH) as api:
+        run_id = finish(api, {"steps": 3, "interval": 0.1})
+        details = api.get(f"/history/{run_id}").json()
+        assert any(
+            sample["name"] == "cpu_percent" and sample["value"] == 37.5
+            for sample in details["telemetry"]
+        )
+        rows = api.get(f"/history/{run_id}/export", params={"format": "csv"}).text
+        assert "telemetry," in rows

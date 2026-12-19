@@ -147,14 +147,16 @@ def dependency_path(runtime, workspace, disconnected):
     return packages
 
 
-def config_path(home, runtime, workspace, script_dir, disconnected):
-    for config in (
-        home / ".config" / "robolab" / "yahboom.local.json",
-        Path("/etc/robolab/yahboom.local.json"),
-    ):
-        if config.exists():
-            return config
+def config_path(home, runtime, workspace, script_dir, disconnected, *, allow_motion=False):
     if script_dir is None:
+        if allow_motion:
+            raise StartupError("script_directory")
+        for config in (
+            home / ".config" / "robolab" / "yahboom.local.json",
+            Path("/etc/robolab/yahboom.local.json"),
+        ):
+            if config.exists():
+                return config
         return None
     path = Path(script_dir)
     files = [path / name for name in ("robot_navigation.py", "robot_config.json")]
@@ -184,7 +186,7 @@ def config_path(home, runtime, workspace, script_dir, disconnected):
                 "config_file": str(files[1]),
                 "log_dir": str(log_dir),
                 "lock_file": str(lock_file),
-                "allow_motion": False,
+                "allow_motion": allow_motion,
             }
         ),
         encoding="utf-8",
@@ -192,7 +194,7 @@ def config_path(home, runtime, workspace, script_dir, disconnected):
     return config
 
 
-def serve(workspace, home, config, packages, disconnected):
+def serve(workspace, home, config, packages, disconnected, experiments_dir=None):
     sys.path.insert(0, str(workspace))
     if packages is not None:
         sys.path.insert(1, str(packages))
@@ -205,7 +207,39 @@ def serve(workspace, home, config, packages, disconnected):
     except (ValueError, OSError) as exc:
         raise StartupError("hardware_config") from exc
     token = secrets.token_urlsafe(32)
-    app = create_app(token, hardware, data_dir=home / ".robolab" / "data")
+    try:
+        app = create_app(
+            token,
+            hardware,
+            data_dir=home / ".robolab" / "data",
+            experiments_dir=experiments_dir,
+            allow_sudo=True,
+        )
+    except ValueError as exc:
+        raise StartupError("experiments_directory") from exc
+
+    def watch_input():
+        from agent.files import directory
+
+        try:
+            with os.fdopen(os.dup(sys.stdin.fileno()), "rb") as commands:
+                while line := commands.readline(32768):
+                    if not line.endswith(b"\n"):
+                        return
+                    try:
+                        folder = Path(json.loads(line)["experiments_dir"])
+                        if not folder.is_relative_to(home) or ".." in folder.parts:
+                            raise ValueError
+                        with directory(folder.parts[1:]):
+                            app.state.experiments_dir = folder
+                    except (OSError, ValueError, KeyError, TypeError):
+                        report(error="experiments_directory")
+                    else:
+                        report(selected=True)
+        finally:
+            disconnected.set()
+
+    threading.Thread(target=watch_input, daemon=True).start()
 
     class SshServer(uvicorn.Server):
         async def startup(self, sockets=None):
@@ -233,8 +267,16 @@ def start():
     if sys.platform != "linux" or sys.version_info < (3, 11):
         raise StartupError("platform")
 
-    header = json.loads(sys.stdin.buffer.readline(8192))
+    header = json.loads(sys.stdin.buffer.readline(16384))
     size = header["size"]
+    allow_motion = header.get("allow_motion", False)
+    if type(allow_motion) is not bool:
+        raise StartupError("hardware_config")
+    experiments_dir = header.get("experiments_dir")
+    if experiments_dir is not None:
+        if not isinstance(experiments_dir, str):
+            raise StartupError("experiments_directory")
+        experiments_dir = Path(experiments_dir)
     if type(size) is not int or not 1 <= size <= 1_048_576:
         raise StartupError("startup")
     archive = sys.stdin.buffer.read(size)
@@ -242,12 +284,6 @@ def start():
         raise StartupError("startup")
 
     disconnected = threading.Event()
-
-    def watch_input():
-        try:
-            os.read(sys.stdin.fileno(), 1)
-        finally:
-            disconnected.set()
 
     signal.signal(signal.SIGHUP, lambda *_: disconnected.set())
     signal.signal(signal.SIGTERM, lambda *_: disconnected.set())
@@ -274,10 +310,16 @@ def start():
         with tempfile.TemporaryDirectory(prefix="session-", dir=runtime) as directory:
             workspace = Path(directory)
             unpack(archive, workspace)
-            config = config_path(home, runtime, workspace, header["script_dir"], disconnected)
+            config = config_path(
+                home,
+                runtime,
+                workspace,
+                header["script_dir"],
+                disconnected,
+                allow_motion=allow_motion,
+            )
             packages = dependency_path(runtime, workspace, disconnected)
-            threading.Thread(target=watch_input, daemon=True).start()
-            serve(workspace, home, config, packages, disconnected)
+            serve(workspace, home, config, packages, disconnected, experiments_dir)
 
 
 if __name__ == "__main__":

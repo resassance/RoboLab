@@ -1,4 +1,5 @@
 import re
+import shlex
 from datetime import datetime
 from typing import Literal, Self
 from uuid import UUID
@@ -9,6 +10,7 @@ from common.parameters import Parameter, Value
 
 PROTOCOL_VERSION = 1
 LOG_LIMIT = 300
+MAX_COMMAND_LINE = 4000
 MANUAL_SCRIPT_ID = "manual-drive"
 MANUAL_HEARTBEAT_TIMEOUT = 1.0
 ManualDirection = Literal["forward", "backward", "left", "right"]
@@ -29,6 +31,8 @@ class Health(BaseModel):
     observability_available: bool = False
     files_available: bool = False
     manual_available: bool = False
+    custom_scripts_available: bool = False
+    sudo_available: bool = False
 
 
 class FileStorage(BaseModel):
@@ -49,6 +53,7 @@ class Script(BaseModel):
     description: str
     entrypoint: str | None = None
     requires_heartbeat: bool = False
+    command_line: bool = False
     parameters: list[Parameter] = Field(default_factory=list)
 
     @model_validator(mode="after")
@@ -67,6 +72,18 @@ class Script(BaseModel):
         return self
 
     def configuration(self, supplied: dict[str, Value]) -> dict[str, Value]:
+        if self.command_line:
+            text = supplied.get("arguments", "")
+            if supplied.keys() - {"arguments"} or not isinstance(text, str):
+                raise ValueError("Введите аргументы командной строки.")
+            if len(text) > MAX_COMMAND_LINE or "\0" in text:
+                raise ValueError(f"Аргументы должны содержать до {MAX_COMMAND_LINE} символов.")
+            try:
+                shlex.split(text)
+            except ValueError as exc:
+                raise ValueError("Проверьте кавычки и экранирование в аргументах.") from exc
+            return {"arguments": text}
+
         unknown = supplied.keys() - {parameter.key for parameter in self.parameters}
         if unknown:
             raise ValueError(f"Неизвестные параметры: {', '.join(sorted(unknown))}.")
@@ -81,6 +98,8 @@ class Script(BaseModel):
 
     def arguments(self, supplied: dict[str, Value]) -> list[str]:
         values = self.configuration(supplied)
+        if self.command_line:
+            return shlex.split(str(values["arguments"]))
         arguments = []
         for parameter in self.parameters:
             if parameter.key not in values:
@@ -100,6 +119,7 @@ class StartRequest(BaseModel):
     script_id: str
     parameters: dict[str, Value] = Field(default_factory=dict, max_length=64)
     supports_lease: bool = False
+    sudo: bool = Field(default=False, strict=True)
 
 
 class ManualRequest(BaseModel):
@@ -186,6 +206,7 @@ class ExperimentDetails(BaseModel):
     run: Experiment
     logs: list[LogLine] = Field(default_factory=list)
     samples: list[MetricSample] = Field(default_factory=list)
+    telemetry: list[MetricSample] = Field(default_factory=list)
 
 
 class SystemTelemetry(BaseModel):

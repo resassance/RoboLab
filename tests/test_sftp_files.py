@@ -45,6 +45,7 @@ def test_lists_folders_and_saves_into_selected_folder(tmp_path):
     folder = home / "Запуски и логи"
     folder.mkdir()
     (home / "readme").touch()
+    (home / "свой файл.py").touch()
     outside = tmp_path / "outside"
     outside.mkdir()
     try:
@@ -59,6 +60,7 @@ def test_lists_folders_and_saves_into_selected_folder(tmp_path):
             storage = await files.file_storage()
             assert storage.max_upload_bytes == 32 * 1024**2
             (root,) = storage.roots
+            assert await files.folder_contents(root, ()) == ([folder.name], ["свой файл.py"])
             assert await files.file_folders(root, ()) == [folder.name]
             assert await files.file_folders(root, (folder.name,)) == []
             for path in [("..",), ("Ложная папка",), ("bad/name",)]:
@@ -210,3 +212,59 @@ def test_dropped_files_and_folders_are_sent_to_open_directory(tmp_path, monkeypa
     assert (target / "Запуск" / "trace.csv").read_bytes() == b"1,2"
     assert (target / "readme.txt").read_bytes() == b"notes"
     assert (target / "taken.txt").read_bytes() == b"existing"
+
+
+def test_folder_picker_lists_files_filters_and_checks_driver(tmp_path):
+    (tmp_path / "Код").mkdir()
+    (tmp_path / "Код" / "robot_navigation.py").write_bytes(b"123")
+    (tmp_path / "Код" / "data.txt").touch()
+    (tmp_path / "robot_navigation.py").symlink_to(tmp_path / "Код" / "robot_navigation.py")
+
+    async def check():
+        async with sftp_files(tmp_path) as files:
+            page = SimpleNamespace(web=False, platform=ft.PagePlatform.LINUX)
+            panel = FilePanel(page, files, None, None, compact=True, purpose="driver")
+            panel.refresh = panel.render
+            await panel.load_storage()
+            panel.render()
+            assert panel.accept.disabled
+            await panel.load_folders(panel.root, ("Код",))
+            panel.render()
+            assert not panel.accept.disabled
+            assert panel.remote_files == {"robot_navigation.py": 3, "data.txt": 0}
+            panel.search.value = "NAV"
+            await panel.filter_entries(None)
+            assert len(panel.folders_view.controls) == 1
+            await panel.load_folders(panel.root, ())
+            assert panel.search.value == ""
+            assert not panel.remote_files
+
+    asyncio.run(check())
+
+
+def test_file_row_opens_python_only_in_current_folder(tmp_path):
+    from unittest.mock import AsyncMock
+
+    (tmp_path / "Запуск.py").touch()
+    (tmp_path / "data.json").touch()
+    (tmp_path / "other").mkdir()
+
+    async def check():
+        async with sftp_files(tmp_path) as files:
+            page = SimpleNamespace(web=False, platform=ft.PagePlatform.ANDROID)
+            launch = AsyncMock()
+            panel = FilePanel(page, files, None, None, compact=True, launch=launch)
+            panel.refresh = panel.render
+            await panel.load_storage()
+            panel.render()
+            _, data, script = panel.folders_view.controls
+            assert data.on_click is None
+            event = SimpleNamespace(control=script)
+            await script.on_click(event)
+            await panel.task
+            launch.assert_awaited_once_with("/", "Запуск.py")
+            await panel.load_folders(panel.root, ("other",))
+            await panel.open_python(event)
+            assert launch.await_count == 1
+
+    asyncio.run(check())

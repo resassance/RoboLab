@@ -40,21 +40,46 @@ class SftpFiles:
             raise RobotError("Папка назначения недоступна.", retryable=False)
         return selected
 
+    async def absolute_folder(self, path: tuple[str, ...]) -> str:
+        async with self.open(10, "Не удалось открыть выбранную папку по SFTP.") as sftp:
+            resolved = await self.folder(sftp, HOME_ROOT, path)
+        try:
+            return resolved.decode("utf-8")
+        except UnicodeError as exc:
+            raise RobotError("Путь к папке на Pi должен быть в UTF-8.", retryable=False) from exc
+
     async def file_storage(self) -> FileStorage:
         async with self.open(10, "Не удалось открыть домашнюю папку по SFTP.") as sftp:
             await self.folder(sftp, HOME_ROOT, ())
         return FileStorage(roots=[HOME_ROOT], max_upload_bytes=DEFAULT_UPLOAD_BYTES)
 
     async def file_folders(self, root: str, path: tuple[str, ...]) -> list[str]:
+        folders, _ = await self.list_directory(root, path)
+        return folders
+
+    async def folder_contents(
+        self, root: str, path: tuple[str, ...]
+    ) -> tuple[list[str], list[str]]:
+        folders, files = await self.list_directory(root, path)
+        return folders, [name for name in files if name.endswith(".py")]
+
+    async def list_directory(
+        self, root: str, path: tuple[str, ...]
+    ) -> tuple[list[str], dict[str, int | None]]:
         async with self.open(15, "Не удалось получить список папок по SFTP.") as sftp:
             folder = await self.folder(sftp, root, path)
-            names = []
+            names, files = [], {}
             async for entry in sftp.scandir(folder):
+                name = entry.filename.decode("utf-8", errors="surrogateescape")
+                if not valid_name(name):
+                    continue
                 if entry.attrs.type == asyncssh.FILEXFER_TYPE_DIRECTORY:
-                    name = entry.filename.decode("utf-8", errors="surrogateescape")
-                    if valid_name(name):
-                        names.append(name)
-        return sorted(names, key=lambda name: (name.casefold(), name))
+                    names.append(name)
+                elif entry.attrs.type == asyncssh.FILEXFER_TYPE_REGULAR:
+                    files[name] = entry.attrs.size
+        return sorted(names, key=lambda name: (name.casefold(), name)), dict(
+            sorted(files.items(), key=lambda item: (item[0].casefold(), item[0]))
+        )
 
     async def create_folder(
         self, root: str, path: tuple[str, ...], name: str, *, exist_ok: bool = False

@@ -201,4 +201,5 @@ def export_experiment(
         {"kind": "sample", **sample, "name": _csv_value(sample["name"])}
         for sample in data["samples"]
     )
+    writer.writerows({"kind": "telemetry", **sample} for sample in data["telemetry"])
     return output.getvalue().encode("utf-8"), "text/csv"

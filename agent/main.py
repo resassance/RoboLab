@@ -8,6 +8,7 @@ import stat
 import sys
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic
 from typing import Annotated, Literal
@@ -38,7 +39,7 @@ from agent.files import (
     parse_file_roots,
     valid_name,
 )
-from agent.supervisor import RunConflict, Supervisor
+from agent.supervisor import RunConflict, RunStopUnconfirmed, Supervisor
 from agent.telemetry import TelemetrySampler
 from agent.yahboom import DeviceBusy, Yahboom, load_yahboom
 from common.protocol import (
@@ -80,14 +81,18 @@ def create_app(
     data_dir: Path | None = None,
     file_roots: Mapping[str, Path] | None = None,
     max_upload_bytes: int = DEFAULT_UPLOAD_BYTES,
+    experiments_dir: Path | None = None,
+    allow_sudo: bool = False,
 ) -> FastAPI:
     if not valid_token(token):
         raise ValueError("RoboLab requires a URL-safe token of 32 to 256 characters")
     expected_auth = f"Bearer {token}".encode("ascii")
     history = ExperimentStore(data_dir / "history.sqlite3" if data_dir is not None else None)
     file_storage = FileRoots(file_roots, max_upload_bytes)
+    if experiments_dir is not None:
+        FileRoots({"Эксперименты": experiments_dir}, max_upload_bytes)
     sampler = TelemetrySampler()
-    supervisor = Supervisor(hardware, history)
+    supervisor = Supervisor(hardware, history, sampler=sampler)
     poweroff_hold_until: float | None = None
     manual_available = hardware is None or hardware.settings.allow_motion
     source = None
@@ -125,6 +130,8 @@ def create_app(
     app = FastAPI(title="RoboLab Agent", lifespan=lifespan, docs_url=None, redoc_url=None)
     auth = [Depends(require_auth)]
 
+    app.state.experiments_dir = experiments_dir
+
     @app.get("/health", dependencies=auth, response_model_exclude_defaults=True)
     async def health() -> Health:
         return Health(
@@ -134,6 +141,8 @@ def create_app(
             observability_available=True,
             files_available=bool(file_storage.roots),
             manual_available=manual_available,
+            custom_scripts_available=app.state.experiments_dir is not None,
+            sudo_available=allow_sudo and app.state.experiments_dir is not None,
         )
 
     def upload_root(root: str, path: list[str]) -> Path:
@@ -236,24 +245,76 @@ def create_app(
                 logger.exception("Could not clear temporary upload")
         return FileReceipt(root=root, path=parts, name=name, size=size)
 
+    def uploaded_scripts() -> dict[str, tuple[Script, Path]]:
+        experiments_dir = app.state.experiments_dir
+        if experiments_dir is None:
+            return {}
+        with directory(experiments_dir.parts[1:]) as fd, os.scandir(fd) as entries:
+            names = sorted(
+                entry.name
+                for entry in entries
+                if entry.name.endswith(".py")
+                and valid_name(entry.name)
+                and entry.is_file(follow_symlinks=False)
+            )
+        catalog = {}
+        for name in names:
+            path = experiments_dir / name
+            script_id = f"uploaded-{sha256(os.fsencode(path)).hexdigest()}"
+            catalog[script_id] = (
+                Script(
+                    id=script_id,
+                    name=name,
+                    entrypoint=name,
+                    command_line=True,
+                    requires_heartbeat=True,
+                    description=f"Скрипт из папки {experiments_dir}",
+                ),
+                path,
+            )
+        return catalog
+
+    async def uploaded_catalog() -> dict[str, tuple[Script, Path]]:
+        try:
+            return await asyncio.to_thread(uploaded_scripts)
+        except OSError as exc:
+            raise HTTPException(503, "Папка пользовательских скриптов недоступна.") from exc
+
     @app.get("/scripts", dependencies=auth)
     async def scripts() -> list[Script]:
         scripts = list(hardware.catalog.values()) if hardware is not None else []
         scripts.extend(script for script, _ in REGISTRY.values())
+        scripts.extend(script for script, _ in (await uploaded_catalog()).values())
         return scripts
 
     @app.post("/runs", dependencies=auth, status_code=201)
     async def start(request: StartRequest) -> RunStarted:
+        generation = supervisor.safety_generation
         script_id = request.script_id
         device = hardware if hardware is not None and script_id in hardware.catalog else None
         registration = (
             (device.catalog[script_id], device.script_path) if device else REGISTRY.get(script_id)
         )
+        if registration is None and script_id.startswith("uploaded-"):
+            registration = (await uploaded_catalog()).get(script_id)
         if registration is None:
             raise HTTPException(404, "Unknown script")
         if device is not None and not request.supports_lease:
             raise HTTPException(422, "Для запуска Yahboom нужен клиент с контролем связи.")
         script, path = registration
+        if request.sudo and not (
+            allow_sudo and script.command_line and script_id.startswith("uploaded-")
+        ):
+            raise HTTPException(403, "sudo доступен только для своих файлов в сеансе SSH.")
+        if script.command_line and not request.supports_lease:
+            raise HTTPException(422, "Для своих файлов нужен клиент с контролем связи.")
+        if (
+            script.command_line
+            and camera.current
+            and camera.current.task
+            and not camera.current.task.done()
+        ):
+            raise HTTPException(409, "Остановите просмотр камеры перед запуском файла.")
         hardware_seconds = None
         try:
             configuration = script.configuration(request.parameters)
@@ -271,6 +332,9 @@ def create_app(
                 hardware_seconds,
                 script_name=script.name,
                 parameters=configuration,
+                uploaded=script.command_line,
+                generation=generation,
+                sudo=request.sudo,
             )
         except RunConflict as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -335,7 +399,10 @@ def create_app(
             raise HTTPException(404, "Unknown run") from exc
 
     def camera_allowed() -> bool:
-        return supervisor.safety is None or not supervisor.safety.latched
+        run = supervisor.active_run
+        return (supervisor.safety is None or not supervisor.safety.latched) and not (
+            supervisor.start_lock.locked() or (run and run.script_id.startswith("uploaded-"))
+        )
 
     @app.post("/camera", dependencies=auth, status_code=201)
     async def start_camera(options: CameraOptions) -> CameraStarted:
@@ -381,7 +448,7 @@ def create_app(
             raise HTTPException(503, "Завершение процесса камеры не подтверждено.") from exc
 
     async def safety_action(reset: bool) -> SafetyState:
-        if hardware is None:
+        if reset and hardware is None:
             raise HTTPException(404, "Адаптер Yahboom не подключён.")
         try:
             if reset:
@@ -390,20 +457,18 @@ def create_app(
                         "Сброс блокировки недоступен во время подготовки к выключению."
                     )
                 return await supervisor.reset_safety()
-            if hardware.settings.camera_device is not None:
-                supervisor.inhibit("Запрошена аварийная остановка.")
-                run = supervisor.active_run
-                if run is not None and run.device_fd is not None:
-                    supervisor.stop(run.id, force=True)
-                await camera.stop()
-            return await supervisor.emergency_stop()
+            return await supervisor.emergency_stop(
+                camera if hardware is not None and source is not None else None
+            )
         except RunConflict as exc:
             raise HTTPException(409, str(exc)) from exc
+        except RunStopUnconfirmed as exc:
+            raise HTTPException(503, "Завершение процесса запуска не подтверждено.") from exc
         except DeviceBusy as exc:
             raise HTTPException(409, "Оборудование занято другим процессом.") from exc
         except CameraUnavailable as exc:
             raise HTTPException(
-                503, "Завершение камеры не подтверждено. Аппаратные запуски заблокированы."
+                503, "Низкий уровень на ENA и ENB подтверждён. Завершение камеры не подтверждено."
             ) from exc
         except OSError as exc:
             logger.exception("Yahboom motor enable cutoff could not be confirmed")
@@ -416,8 +481,9 @@ def create_app(
     @app.post("/safety/prepare-poweroff", dependencies=auth)
     async def prepare_poweroff() -> SafetyState:
         nonlocal poweroff_hold_until
-        if hardware is not None:
-            poweroff_hold_until = monotonic() + POWEROFF_HOLD_SECONDS
+        if hardware is None:
+            raise HTTPException(404, "Адаптер Yahboom не подключён.")
+        poweroff_hold_until = monotonic() + POWEROFF_HOLD_SECONDS
         return await safety_action(reset=False)
 
     @app.post("/safety/reset", dependencies=auth)
@@ -554,6 +620,7 @@ def run() -> None:
         "--token-file", type=Path, metavar="PATH", help="read a private token file on Linux"
     )
     parser.add_argument("--data-dir", type=Path, default=Path.home() / ".robolab" / "data")
+    parser.add_argument("--experiments-dir", type=Path, metavar="/путь")
     parser.add_argument("--file-root", action="append", default=[], metavar="ИМЯ=/путь")
     parser.add_argument("--max-upload-mib", type=int, default=DEFAULT_UPLOAD_BYTES // (1024**2))
     source = parser.add_mutually_exclusive_group()
@@ -578,6 +645,7 @@ def run() -> None:
             data_dir=options.data_dir,
             file_roots=parse_file_roots(options.file_root),
             max_upload_bytes=options.max_upload_mib * 1024**2,
+            experiments_dir=options.experiments_dir,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
