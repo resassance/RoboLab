@@ -225,6 +225,9 @@ def test_stop_timeout_retains_session_until_worker_exits(monkeypatch, fake_camer
             assert fake_camera[2].exists()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux", reason="Uploaded experiments use Linux file descriptors"
+)
 def test_uploaded_script_and_preview_cannot_share_camera(fake_camera, tmp_path):
     (tmp_path / "capture.py").write_text("import time;time.sleep(25)")
     with TestClient(

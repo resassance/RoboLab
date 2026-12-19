@@ -239,6 +239,7 @@ def test_agent_stops_when_ssh_connection_is_lost(tmp_path):
     asyncio.run(check())
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Raspberry Pi agent requires Linux")
 def test_selected_driver_can_enable_motion_for_the_managed_session(tmp_path, monkeypatch):
     import json
 
