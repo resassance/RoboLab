@@ -134,7 +134,10 @@ jobs:
           signer=$(find "${ANDROID_HOME:?}/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           "$signer" verify dist/*.apk
           if [[ -n "$RELEASE_TAG" ]]; then
-            certificate=$("$signer" verify --print-certs dist/*.apk | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+            "$signer" verify --print-certs-pem dist/*.apk > "$RUNNER_TEMP/signers.pem"
+            test "$(grep -c 'BEGIN CERTIFICATE' "$RUNNER_TEMP/signers.pem")" -eq 1
+            certificate=$(openssl x509 -in "$RUNNER_TEMP/signers.pem" -outform DER | sha256sum | cut -d' ' -f1)
+            echo "APK certificate SHA-256 $certificate"
             test "$certificate" = b19eec0930e4fa580651cbf2e8f1180e908d7f3cf34698fcf66aa65c67b380de
           fi
       - uses: actions/upload-artifact@v7.0.2
